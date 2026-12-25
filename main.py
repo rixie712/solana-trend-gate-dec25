@@ -1,117 +1,181 @@
+"""Hourly-bar trend follower speaking newline-delimited JSON.
+
+Wire format: a hello line, then batch lines carrying one bar
+per symbol, then a done line.  Every batch gets exactly one
+reply line back.  The book holds at most one symbol, and only
+while price, the short average, and the long average stay in
+the right order with a day of upward drift behind them.
+Otherwise the account sits in cash.
+"""
+
 import json
 import sys
+from statistics import fmean
 
-# Trend-gate paper bot for the solana-bars-1h replay, Dec 25 wave.
-# Hello first, then one batch of hourly bars at a time, one reply
-# per batch. The rule is fixed before the window opens: hold a
-# symbol only while its close sits over its 24-bar average, that
-# average sits over the 72-bar average, and a day of momentum
-# backs it up. When nothing passes, cash wins; no slippage
-# is paid for entertainment.
+# Window lengths, counted in hourly bars.
+SHORT_SPAN = 24
+LONG_SPAN = 72
+LOOKBACK_FOR_RISE = 6
+COOLDOWN_BARS = 24
+SLIPPAGE_LIMIT_BPS = 300
 
-HISTORY = {}
-PEAK = {}
-HELLO = {}
-ORDER_SEQ = [0]
-LAST_BUY_SEQ = [-100]
-
-FAST_WINDOW = 24   # bars for the fast average
-SLOW_WINDOW = 72   # bars for the slow average
-assert FAST_WINDOW < SLOW_WINDOW
+# Entry acceptance band for the trailing-day move and for the
+# typical absolute hourly step, both as plain fractions.
+MOMENTUM_FLOOR = 0.01
+MOMENTUM_CEILING = 0.25
+STEP_FLOOR = 0.001
+STEP_CEILING = 0.03
+PEAK_GIVEBACK = 0.96        # sell once 4% below the best close seen
 
 
-def sma(values, window):
-    if len(values) < window:
+def tail_mean(series, span):
+    """Mean of the final ``span`` values; None when history is short."""
+    if len(series) < span:
         return None
-    return sum(values[-window:]) / window
+    return fmean(series[-span:])
 
 
-def volatility(values):
-    recent = values[-25:]
-    moves = [abs(b / a - 1.0) for a, b in zip(recent, recent[1:]) if a > 0]
-    return sum(moves) / len(moves) if moves else 0.0
+def typical_step(series):
+    """Average absolute fractional move across the last day of bars."""
+    window = series[-25:]
+    steps = [
+        abs(later / earlier - 1.0)
+        for earlier, later in zip(window, window[1:])
+        if earlier > 0
+    ]
+    return fmean(steps) if steps else 0.0
 
 
-def next_id():
-    ORDER_SEQ[0] += 1
-    return "o%d" % ORDER_SEQ[0]
+class TrendGate:
+    """All cross-batch memory for the strategy in one object."""
 
+    def __init__(self):
+        self.closes = {}        # symbol -> list of closes, oldest first
+        self.high_water = {}    # symbol -> highest close while held
+        self.hello = {}
+        self.counter = 0
+        self.last_purchase_seq = -100
 
-def decide(state, batch):
-    orders = []
-    if HELLO.get("warmup_bars", 0) and batch["seq"] < HELLO["warmup_bars"]:
+    # -- helpers ---------------------------------------------------
+    def mint_client_id(self):
+        self.counter += 1
+        return "o%d" % self.counter
+
+    def remember_bars(self, bars):
+        for bar in bars:
+            self.closes.setdefault(bar["symbol"], []).append(int(bar["c"]))
+
+    # -- exit rule -------------------------------------------------
+    def exit_orders(self, holdings):
+        orders = []
+        for symbol, qty in holdings.items():
+            series = self.closes.get(symbol, [])
+            if qty <= 0 or len(series) < SHORT_SPAN:
+                continue
+            best = max(self.high_water.get(symbol, series[-1]), series[-1])
+            self.high_water[symbol] = best
+            trend_broken = series[-1] < tail_mean(series, SHORT_SPAN)
+            faded_from_peak = series[-1] < best * PEAK_GIVEBACK
+            if trend_broken or faded_from_peak:
+                orders.append(
+                    {
+                        "side": "sell",
+                        "client_id": self.mint_client_id(),
+                        "symbol": symbol,
+                        "qty": str(qty),
+                        "max_slippage_bps": SLIPPAGE_LIMIT_BPS,
+                    }
+                )
+                self.high_water.pop(symbol, None)
         return orders
-    cash = int(state["cash_quote_units"])
-    equity = int(state["equity_quote_units"])
-    held = {p["symbol"]: int(p["qty"]) for p in state["positions"]}
 
-    # Exits first: trend broken, or 4% off the peak close, sell whole.
-    for symbol, qty in held.items():
-        closes = HISTORY.get(symbol, [])
-        if len(closes) < 24 or qty <= 0:
-            continue
-        peak = max(PEAK.get(symbol, closes[-1]), closes[-1])
-        PEAK[symbol] = peak
-        if closes[-1] < sma(closes, 24) or closes[-1] < peak * 0.96:
-            orders.append({
-                "side": "sell", "client_id": next_id(), "symbol": symbol,
-                "qty": str(qty), "max_slippage_bps": 300,
-            })
-            PEAK.pop(symbol, None)
-    if orders or held or batch["seq"] - LAST_BUY_SEQ[0] < 24:
-        return orders
+    # -- entry rule ------------------------------------------------
+    def strongest_candidate(self):
+        """Symbol with the largest qualifying day move, or None."""
+        champion = None  # (momentum, symbol)
+        for symbol, series in self.closes.items():
+            if len(series) < LONG_SPAN:
+                continue
+            short_avg = tail_mean(series, SHORT_SPAN)
+            long_avg = tail_mean(series, LONG_SPAN)
+            day_move = series[-1] / series[-25] - 1.0
+            # The short average also has to be climbing compared
+            # with where it stood six bars back; level alone can
+            # describe a trend that has already stalled.
+            short_avg_earlier = tail_mean(series[:-LOOKBACK_FOR_RISE], SHORT_SPAN)
+            gates = (
+                series[-1] > short_avg > long_avg
+                and short_avg > short_avg_earlier
+                and MOMENTUM_FLOOR < day_move < MOMENTUM_CEILING
+                and STEP_FLOOR < typical_step(series) < STEP_CEILING
+            )
+            if gates and (champion is None or day_move > champion[0]):
+                champion = (day_move, symbol)
+        return champion[1] if champion else None
 
-    # Entry: the single best momentum symbol that passes every gate.
-    best = None
-    for symbol, closes in HISTORY.items():
-        if len(closes) < 72:
-            continue
-        fast, slow = sma(closes, 24), sma(closes, 72)
-        momentum = closes[-1] / closes[-25] - 1.0
-        vol = volatility(closes)
-        # Momentum must be real but not a blowoff: past +25% in a
-        # day the gate is chasing, not following, the trend. The
-        # fast average must also be rising versus six bars ago,
-        # so a flat, exhausted trend does not pass on level alone.
-        fast_rising = fast > sma(closes[:-6], 24)
-        if closes[-1] > fast > slow and fast_rising and 0.01 < momentum < 0.25 and 0.001 < vol < 0.03:
-            if best is None or momentum > best[0]:
-                best = (momentum, symbol)
-    if best is None or cash <= 0:
-        return orders
-    symbol = best[1]
-    cap_bps = HELLO.get("caps", {}).get("max_weight_bps", 5000)
-    spend = min(int(cash * 0.9), equity * cap_bps // 10000)
-    if spend > 0:
-        orders.append({
-            "side": "buy", "client_id": next_id(), "symbol": symbol,
-            "notional_quote_units": str(spend), "max_slippage_bps": 300,
-        })
-        PEAK[symbol] = HISTORY[symbol][-1]
-        LAST_BUY_SEQ[0] = batch["seq"]
-    return orders
+    def entry_order(self, account, seq):
+        cash = int(account["cash_quote_units"])
+        if cash <= 0:
+            return []
+        symbol = self.strongest_candidate()
+        if symbol is None:
+            return []
+        equity = int(account["equity_quote_units"])
+        weight_bps = self.hello.get("caps", {}).get("max_weight_bps", 5000)
+        budget = min(int(cash * 0.9), equity * weight_bps // 10000)
+        if budget <= 0:
+            return []
+        self.high_water[symbol] = self.closes[symbol][-1]
+        self.last_purchase_seq = seq
+        return [
+            {
+                "side": "buy",
+                "client_id": self.mint_client_id(),
+                "symbol": symbol,
+                "notional_quote_units": str(budget),
+                "max_slippage_bps": SLIPPAGE_LIMIT_BPS,
+            }
+        ]
+
+    # -- per-batch decision ----------------------------------------
+    def decide(self, account, seq):
+        warmup = self.hello.get("warmup_bars", 0)
+        if warmup and seq < warmup:
+            return []
+        holdings = {
+            position["symbol"]: int(position["qty"])
+            for position in account["positions"]
+        }
+        exits = self.exit_orders(holdings)
+        # One position at a time, and a full day must pass after
+        # a purchase before the next entry is even considered.
+        if exits or holdings or seq - self.last_purchase_seq < COOLDOWN_BARS:
+            return exits
+        return self.entry_order(account, seq)
 
 
-def main():
-    out = sys.stdout
-    for line in sys.stdin:
-        line = line.strip()
+def serve(stream_in, stream_out):
+    gate = TrendGate()
+    for raw in stream_in:
+        line = raw.strip()
         if not line:
             continue
-        msg = json.loads(line)
-        kind = msg.get("type")
+        message = json.loads(line)
+        kind = message.get("type")
         if kind == "hello":
-            HELLO.update(msg)
+            gate.hello.update(message)
         elif kind == "batch":
-            for bar in msg["bars"]:
-                HISTORY.setdefault(bar["symbol"], []).append(int(bar["c"]))
-            reply = {"type": "reply", "seq": msg["seq"],
-                     "orders": decide(msg["account"], msg)}
-            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
-            out.flush()
+            gate.remember_bars(message["bars"])
+            reply = {
+                "type": "reply",
+                "seq": message["seq"],
+                "orders": gate.decide(message["account"], message["seq"]),
+            }
+            stream_out.write(json.dumps(reply, separators=(",", ":")) + "\n")
+            stream_out.flush()
         elif kind == "done":
             return
 
 
 if __name__ == "__main__":
-    main()
+    serve(sys.stdin, sys.stdout)
