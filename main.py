@@ -6,7 +6,7 @@ import sys
 # per batch. The rule is fixed before the window opens: hold a
 # symbol only while its close sits over its 24-bar average, that
 # average sits over the 72-bar average, and a day of momentum
-# backs it up. When nothing passes, cash wins and no slippage
+# backs it up. When nothing passes, cash wins; no slippage
 # is paid for entertainment.
 
 HISTORY = {}
@@ -14,6 +14,10 @@ PEAK = {}
 HELLO = {}
 ORDER_SEQ = [0]
 LAST_BUY_SEQ = [-100]
+
+FAST_WINDOW = 24   # bars for the fast average
+SLOW_WINDOW = 72   # bars for the slow average
+assert FAST_WINDOW < SLOW_WINDOW
 
 
 def sma(values, window):
