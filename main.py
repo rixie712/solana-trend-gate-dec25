@@ -69,7 +69,12 @@ def decide(state, batch):
         fast, slow = sma(closes, 24), sma(closes, 72)
         momentum = closes[-1] / closes[-25] - 1.0
         vol = volatility(closes)
-        if closes[-1] > fast > slow and momentum > 0.01 and 0.001 < vol < 0.03:
+        # Momentum must be real but not a blowoff: past +25% in a
+        # day the gate is chasing, not following, the trend. The
+        # fast average must also be rising versus six bars ago,
+        # so a flat, exhausted trend does not pass on level alone.
+        fast_rising = fast > sma(closes[:-6], 24)
+        if closes[-1] > fast > slow and fast_rising and 0.01 < momentum < 0.25 and 0.001 < vol < 0.03:
             if best is None or momentum > best[0]:
                 best = (momentum, symbol)
     if best is None or cash <= 0:
